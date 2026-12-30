@@ -42,6 +42,9 @@ func (testTools) CallTool(ctx context.Context, req *protocol.CallToolRequest) (*
 		return text(s)
 	case "empty":
 		return text("")
+	case "tenant":
+		tenant, _ := ctx.Value(tenantKey{}).(string)
+		return text(tenant)
 	case "whoami":
 		client := handler.ClientInfoFromContext(ctx)
 		return text(client.Name + " " + client.Version)
