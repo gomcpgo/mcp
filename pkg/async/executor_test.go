@@ -458,3 +458,37 @@ func TestExecute_ContextCancellation(t *testing.T) {
 		t.Errorf("expected operation to complete despite context cancellation, got %s", continueResult.Status)
 	}
 }
+// A cancelled operation stays cancelled, also when its function ignores the
+// context and returns a result afterwards.
+func TestCancel_OutcomeStaysWhenFunctionReturnsLater(t *testing.T) {
+	executor := NewExecutor(ExecutorConfig{})
+	defer executor.Stop()
+
+	operation := func(ctx context.Context) (interface{}, error) {
+		time.Sleep(100 * time.Millisecond)
+		return "finished anyway", nil
+	}
+	result, err := executor.Execute(context.Background(), operation, ExecuteOptions{
+		Type:    "stubborn_op",
+		Timeout: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if err := executor.Cancel(result.OperationID); err != nil {
+		t.Fatalf("unexpected error cancelling: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	continueResult, err := executor.Continue(context.Background(), result.OperationID, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if continueResult.Status != StatusFailed || continueResult.Error != "operation cancelled" {
+		t.Errorf("got status %s, error %q, want failed with \"operation cancelled\"", continueResult.Status, continueResult.Error)
+	}
+	if err := executor.Cancel(result.OperationID); err == nil {
+		t.Errorf("expected an error when cancelling an operation that is not running")
+	}
+}

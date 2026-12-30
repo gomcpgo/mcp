@@ -73,13 +73,10 @@ func (e *OperationExecutor) Execute(ctx context.Context, operation OperationFunc
 		result, err := operation(opCtx)
 		
 		// Update operation status
-		op.EndTime = timeNow().Now()
 		if err != nil {
-			op.Status = StatusFailed
-			op.Error = err
+			op.finish(StatusFailed, nil, err)
 		} else {
-			op.Status = StatusCompleted
-			op.Result = result
+			op.finish(StatusCompleted, result, nil)
 		}
 	}()
 	
@@ -87,15 +84,16 @@ func (e *OperationExecutor) Execute(ctx context.Context, operation OperationFunc
 	select {
 	case <-op.CompleteCh:
 		// Operation completed
-		if op.Error != nil {
+		_, opResult, opErr, _ := op.outcome()
+		if opErr != nil {
 			return &ExecuteResult{
 				Status: StatusFailed,
-				Error:  op.Error.Error(),
+				Error:  opErr.Error(),
 			}, nil
 		}
 		return &ExecuteResult{
 			Status: StatusCompleted,
-			Result: op.Result,
+			Result: opResult,
 		}, nil
 		
 	case <-timeNow().After(timeout):
@@ -131,24 +129,25 @@ func (e *OperationExecutor) Continue(ctx context.Context, operationID string, wa
 		return nil, err
 	}
 	
-	log.Printf("[ASYNC] Found operation %s with status: %s, type: %s", operationID, op.Status, op.Type)
+	status, opResult, opErr, _ := op.outcome()
+	log.Printf("[ASYNC] Found operation %s with status: %s, type: %s", operationID, status, op.Type)
 	
 	// Check current status
-	if op.Status != StatusRunning {
+	if status != StatusRunning {
 		// Operation already completed
-		if op.Error != nil {
+		if opErr != nil {
 			return &ContinueResult{
 				Status:        StatusFailed,
 				OperationID:   operationID,
 				OperationType: op.Type,
-				Error:         op.Error.Error(),
+				Error:         opErr.Error(),
 			}, nil
 		}
 		return &ContinueResult{
 			Status:        StatusCompleted,
 			OperationID:   operationID,
 			OperationType: op.Type,
-			Result:        op.Result,
+			Result:        opResult,
 		}, nil
 	}
 	
@@ -156,19 +155,20 @@ func (e *OperationExecutor) Continue(ctx context.Context, operationID string, wa
 	select {
 	case <-op.CompleteCh:
 		// Operation completed
-		if op.Error != nil {
+		_, opResult, opErr, _ := op.outcome()
+		if opErr != nil {
 			return &ContinueResult{
 				Status:        StatusFailed,
 				OperationID:   operationID,
 				OperationType: op.Type,
-				Error:         op.Error.Error(),
+				Error:         opErr.Error(),
 			}, nil
 		}
 		return &ContinueResult{
 			Status:        StatusCompleted,
 			OperationID:   operationID,
 			OperationType: op.Type,
-			Result:        op.Result,
+			Result:        opResult,
 		}, nil
 		
 	case <-timeNow().After(waitTime):
@@ -194,16 +194,14 @@ func (e *OperationExecutor) Cancel(operationID string) error {
 		return err
 	}
 	
-	if op.Status != StatusRunning {
-		return fmt.Errorf("operation %s is not running (status: %s)", operationID, op.Status)
+	if !op.finish(StatusFailed, nil, fmt.Errorf("operation cancelled")) {
+		status, _, _, _ := op.outcome()
+		return fmt.Errorf("operation %s is not running (status: %s)", operationID, status)
 	}
 	
 	// Cancel the operation
 	if op.cancelFunc != nil {
 		op.cancelFunc()
-		op.Status = StatusFailed
-		op.Error = fmt.Errorf("operation cancelled")
-		op.EndTime = timeNow().Now()
 	}
 	
 	return nil

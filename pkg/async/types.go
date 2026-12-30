@@ -2,6 +2,7 @@ package async
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -17,7 +18,12 @@ const (
 	StatusFailed    OperationStatus = "failed"
 )
 
-// Operation represents a tracked async operation
+// Operation represents a tracked async operation.
+//
+// Status, Result, Error and EndTime change while the operation runs: the
+// goroutine of the operation, Cancel and the cleanup all set them. They are
+// guarded by mu, so the package reads them with outcome and sets them with
+// finish. The other fields do not change after the operation was created.
 type Operation struct {
 	ID         string
 	Type       string
@@ -28,6 +34,31 @@ type Operation struct {
 	EndTime    time.Time
 	CompleteCh chan struct{}
 	cancelFunc context.CancelFunc // For cancelling the operation
+
+	mu sync.Mutex
+}
+
+// finish records how the operation ended. The first outcome stays: an
+// operation that was cancelled is not turned into a completed one when its
+// function returns later. It reports whether this call set the outcome.
+func (op *Operation) finish(status OperationStatus, result interface{}, err error) bool {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.Status != StatusRunning {
+		return false
+	}
+	op.Status = status
+	op.Result = result
+	op.Error = err
+	op.EndTime = timeNow().Now()
+	return true
+}
+
+// outcome returns the fields that finish sets, read together.
+func (op *Operation) outcome() (status OperationStatus, result interface{}, err error, endTime time.Time) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.Status, op.Result, op.Error, op.EndTime
 }
 
 // ExecuteOptions configures how an operation should be executed

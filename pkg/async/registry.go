@@ -49,7 +49,8 @@ func (r *OperationRegistry) Get(id string) (*Operation, error) {
 		return nil, fmt.Errorf("operation not found: %s", id)
 	}
 	
-	log.Printf("[REGISTRY] Retrieved operation %s (type: %s, status: %s)", id, op.Type, op.Status)
+	status, _, _, _ := op.outcome()
+	log.Printf("[REGISTRY] Retrieved operation %s (type: %s, status: %s)", id, op.Type, status)
 	return op, nil
 }
 
@@ -117,8 +118,9 @@ func (r *OperationRegistry) cleanupExpired() {
 	
 	for id, op := range r.operations {
 		// Remove operations that have been completed/failed for longer than retention period
-		if op.Status != StatusRunning {
-			if now.Sub(op.EndTime) > r.config.RetentionPeriod {
+		status, _, _, endTime := op.outcome()
+		if status != StatusRunning {
+			if now.Sub(endTime) > r.config.RetentionPeriod {
 				delete(r.operations, id)
 			}
 		} else {
@@ -128,9 +130,7 @@ func (r *OperationRegistry) cleanupExpired() {
 				if op.cancelFunc != nil {
 					op.cancelFunc()
 				}
-				op.Status = StatusFailed
-				op.Error = fmt.Errorf("operation exceeded maximum lifetime")
-				op.EndTime = now
+				op.finish(StatusFailed, nil, fmt.Errorf("operation exceeded maximum lifetime"))
 				// Don't delete immediately, let retention period handle it
 			}
 		}
