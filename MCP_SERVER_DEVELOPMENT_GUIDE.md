@@ -7,12 +7,13 @@ A comprehensive guide for building Model Context Protocol (MCP) servers using th
 1. [Architecture Patterns](#architecture-patterns)
 2. [Project Structure](#project-structure)
 3. [Core Components](#core-components)
-4. [Implementation Steps](#implementation-steps)
-5. [Best Practices](#best-practices)
-6. [Testing Strategies](#testing-strategies)
-7. [Common Gotchas](#common-gotchas)
-8. [Performance Considerations](#performance-considerations)
-9. [Deployment & Distribution](#deployment--distribution)
+4. [Framework Features](#framework-features)
+5. [Implementation Steps](#implementation-steps)
+6. [Best Practices](#best-practices)
+7. [Testing Strategies](#testing-strategies)
+8. [Common Gotchas](#common-gotchas)
+9. [Performance Considerations](#performance-considerations)
+10. [Deployment & Distribution](#deployment--distribution)
 
 ## Architecture Patterns
 
@@ -386,6 +387,61 @@ type ToolParameters struct {
 }
 ```
 
+## Framework Features
+
+What the framework does for a server, beyond `ListTools` and `CallTool`. The README has the full examples.
+
+### Typed tools
+
+For a new server, prefer `handler.NewTools()` and `handler.AddTool` over a hand-written tool list, hand-written schemas and a switch over tool names. One call registers the definition, a struct for the arguments and the function.
+
+```go
+type GenerateArgs struct {
+    Prompt string `json:"prompt" description:"What the image shows"`
+    Model  string `json:"model,omitempty" enum:"flux,sdxl"`
+    Width  int    `json:"width,omitempty"`
+}
+
+tools := handler.NewTools()
+handler.AddTool(tools, protocol.Tool{Name: "generate_image", Description: "Generates an image"},
+    func(ctx context.Context, args GenerateArgs) (*protocol.CallToolResponse, error) {
+        result, err := generator.GenerateImage(ctx, generation.GenerateParams{Prompt: args.Prompt, Model: args.Model, Width: args.Width})
+        if err != nil {
+            return nil, err
+        }
+        return buildGenerateResponse(result), nil
+    })
+registry.RegisterToolHandler(tools)
+```
+
+- The schema comes from the struct: the `json` tag names the argument, `omitempty` or a pointer makes it optional, the `description` and `enum` tags do what they say.
+- The arguments are checked and decoded before the function runs. The parameter extraction code and the two gotchas about type assertions and numbers go away.
+- A tool that is listed and not handled, or handled and not listed, can not happen.
+- Existing servers with their own `ListTools` and `CallTool` keep working. There is no need to convert them.
+
+### Errors
+
+- Return a plain error from `CallTool` when the tool failed. The framework sends it as a tool result with `isError` set, so the model reads the message and can react. Write the message for the model: say what went wrong and what to try.
+- Return a `*protocol.Error` only when the request itself is wrong, for example `&protocol.Error{Code: protocol.InvalidParams, Message: "Unknown tool: " + req.Name}` in the default case of the switch.
+- A panic in a handler is caught and answered as an internal error. The server keeps running.
+
+### Instructions
+
+`server.Options.Instructions` is a text the client gives to the model before any tool is called. Put rules there that apply to all tools, in place of a `guide` tool that the model has to remember to call.
+
+### Serving over HTTP
+
+`srv.HTTPHandler()` returns an `http.Handler` for a server that many clients reach over the network. Mount it on your own `http.Server` with your own TLS and token check. Values that your middleware puts into the request's context reach `CallTool`. Progress, log notifications and elicitation need a stream and are not available over HTTP.
+
+### Logging
+
+The log on standard error has one line per request and never the arguments or results. Set `MCP_LOG_PAYLOADS=1` in the environment of the server to log every message in full while debugging.
+
+### Other
+
+- `handler.ClientInfoFromContext(ctx)` gives the name and version of the client.
+- `server.Options.ToolsListChanged` and `srv.SendNotification(protocol.NotificationToolsListChanged, nil)` are for a server whose list of tools changes while it runs.
+
 ## Implementation Steps
 
 ### Step 1: Define Your Tools
@@ -693,6 +749,35 @@ func TestParameterExtraction(t *testing.T) {
 }
 ```
 
+### Protocol Tests
+
+Test the whole server over the protocol, in memory, with the `mcptest` client. It does the handshake and sends real `tools/list` and `tools/call` requests, so the test also covers the schemas and the error handling.
+
+```go
+func TestServerOverTheProtocol(t *testing.T) {
+    registry := handler.NewHandlerRegistry()
+    registry.RegisterToolHandler(h)
+    client := mcptest.NewClient(t, server.Options{Name: "my-server", Version: "1.0.0", Registry: registry})
+
+    if _, err := client.Initialize(); err != nil {
+        t.Fatal(err)
+    }
+    result, err := client.CallTool("generate_image", map[string]interface{}{"prompt": "a cat"})
+    if err != nil {
+        t.Fatal(err) // protocol error
+    }
+    if result.IsError {
+        t.Fatalf("tool failed: %s", result.Content[0].Text)
+    }
+}
+```
+
+A built server can also be driven from a shell pipe. The answers are written before the server exits:
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./bin/mcp-server
+```
+
 ### Integration Tests
 
 Test the full MCP server with terminal mode:
@@ -721,6 +806,8 @@ func createTestServer(t *testing.T, handler func(w http.ResponseWriter, r *http.
 ## Common Gotchas
 
 ### 1. Parameter Type Handling
+
+Typed tools (see [Framework Features](#framework-features)) check and decode the arguments for you. This gotcha and the next one apply to a server that reads the arguments map itself.
 
 MCP parameters come as `map[string]interface{}`. Handle type assertions carefully:
 
