@@ -42,6 +42,9 @@ func (testTools) CallTool(ctx context.Context, req *protocol.CallToolRequest) (*
 		return text(s)
 	case "empty":
 		return text("")
+	case "whoami":
+		client := handler.ClientInfoFromContext(ctx)
+		return text(client.Name + " " + client.Version)
 	case "fail":
 		return nil, errors.New("upstream said no")
 	case "panic":
@@ -102,6 +105,24 @@ func TestClientHandshakeListAndCall(t *testing.T) {
 	}
 	if result.IsError || len(result.Content) != 1 || result.Content[0].Text != "hello" {
 		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestHandlerLearnsWhoCalls(t *testing.T) {
+	client := mcptest.NewClient(t, toolOptions())
+
+	// Before initialize the client is not known.
+	result, err := client.CallTool("whoami", nil)
+	if err != nil || result.Content[0].Text != " " {
+		t.Errorf("before initialize: %+v, %v", result, err)
+	}
+
+	if _, err := client.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	result, err = client.CallTool("whoami", nil)
+	if err != nil || result.Content[0].Text != "mcptest 1.0.0" {
+		t.Errorf("after initialize: %+v, %v", result, err)
 	}
 }
 

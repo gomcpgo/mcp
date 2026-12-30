@@ -19,26 +19,26 @@ import (
 // handler.ErrElicitationNotSupported, so errors.Is works with either.
 var ErrElicitationNotSupported = handler.ErrElicitationNotSupported
 
-// serverElicitor adapts *Server to the handler.Elicitor interface so the
-// request dispatcher can inject the Server's Elicit method into handler ctx
-// without the handler package importing server.
-type serverElicitor struct {
-	s *Server
+// sessionElicitor adapts a session to the handler.Elicitor interface so the
+// request dispatcher can inject elicit into handler ctx without the handler
+// package importing server.
+type sessionElicitor struct {
+	ss *session
 }
 
-func (e serverElicitor) Elicit(ctx context.Context, message string, requestedSchema json.RawMessage) (*protocol.ElicitationResult, error) {
-	return e.s.Elicit(ctx, message, requestedSchema)
+func (e sessionElicitor) Elicit(ctx context.Context, message string, requestedSchema json.RawMessage) (*protocol.ElicitationResult, error) {
+	return e.ss.elicit(ctx, message, requestedSchema)
 }
 
-// defaultElicitationTimeout caps how long Server.Elicit waits for a client
+// defaultElicitationTimeout caps how long elicit waits for a client
 // response when the caller has no ctx deadline of its own.
 const defaultElicitationTimeout = 5 * time.Minute
 
 // Elicit sends an elicitation/create request to the connected client and
 // blocks until the client responds, ctx is cancelled, or the default 5-minute
 // timeout fires (whichever the caller's ctx deadline or the default hits
-// first). Only one elicitation may be in flight at a time per Server
-// instance — concurrent callers serialize.
+// first). Only one elicitation may be in flight at a time per connection,
+// concurrent callers serialize.
 //
 // Returns ErrElicitationNotSupported if the client did not advertise the
 // elicitation capability. On ctx cancellation the server emits
@@ -48,20 +48,28 @@ func (s *Server) Elicit(
 	message string,
 	requestedSchema json.RawMessage,
 ) (*protocol.ElicitationResult, error) {
-	if !s.clientSupportsElicitation() {
+	return s.conn.elicit(ctx, message, requestedSchema)
+}
+
+func (ss *session) elicit(
+	ctx context.Context,
+	message string,
+	requestedSchema json.RawMessage,
+) (*protocol.ElicitationResult, error) {
+	if !ss.clientSupportsElicitation() {
 		return nil, ErrElicitationNotSupported
 	}
 
-	// Acquire the per-server mutex so only one elicitation is ever on the
+	// Acquire the per-connection mutex so only one elicitation is ever on the
 	// wire. Respect ctx while waiting for the mutex so a cancelled caller
 	// doesn't queue up behind a slow prior elicitation forever.
-	if err := s.acquireElicitMu(ctx); err != nil {
+	if err := ss.acquireElicitMu(ctx); err != nil {
 		return nil, err
 	}
-	defer s.elicitMu.Unlock()
+	defer ss.elicitMu.Unlock()
 
 	// Build and send the request.
-	id := s.outbound.nextID()
+	id := ss.outbound.nextID()
 	params := protocol.ElicitationRequestParams{
 		Message:         message,
 		RequestedSchema: requestedSchema,
@@ -77,10 +85,10 @@ func (s *Server) Elicit(
 		Params:  paramsJSON,
 	}
 
-	waitCh := s.outbound.register(id)
+	waitCh := ss.outbound.register(id)
 
-	if err := s.transport.SendRequest(req); err != nil {
-		s.outbound.cancel(id)
+	if err := ss.transport.SendRequest(req); err != nil {
+		ss.outbound.cancel(id)
 		return nil, fmt.Errorf("send elicitation request: %w", err)
 	}
 
@@ -104,13 +112,13 @@ func (s *Server) Elicit(
 		return parseElicitationResult(resp)
 
 	case <-ctx.Done():
-		s.outbound.cancel(id)
-		s.emitCancelled(id, ctx.Err())
+		ss.outbound.cancel(id)
+		ss.emitCancelled(id, ctx.Err())
 		return nil, ctx.Err()
 
 	case <-timeoutCh:
-		s.outbound.cancel(id)
-		s.emitCancelled(id, errors.New("elicitation timeout"))
+		ss.outbound.cancel(id)
+		ss.emitCancelled(id, errors.New("elicitation timeout"))
 		return nil, fmt.Errorf("elicitation timed out after %v", defaultElicitationTimeout)
 	}
 }
@@ -118,17 +126,17 @@ func (s *Server) Elicit(
 // clientSupportsElicitation reports whether the most recent initialize
 // handshake declared elicitation support. Returns false if no initialize
 // has happened yet.
-func (s *Server) clientSupportsElicitation() bool {
-	s.clientCapsMu.RLock()
-	defer s.clientCapsMu.RUnlock()
-	return s.clientCaps != nil && s.clientCaps.Elicitation != nil
+func (ss *session) clientSupportsElicitation() bool {
+	ss.clientMu.RLock()
+	defer ss.clientMu.RUnlock()
+	return ss.client != nil && ss.client.Capabilities.Elicitation != nil
 }
 
 // acquireElicitMu takes the elicitation mutex while honouring ctx.
-func (s *Server) acquireElicitMu(ctx context.Context) error {
+func (ss *session) acquireElicitMu(ctx context.Context) error {
 	acquired := make(chan struct{})
 	go func() {
-		s.elicitMu.Lock()
+		ss.elicitMu.Lock()
 		close(acquired)
 	}()
 	select {
@@ -140,7 +148,7 @@ func (s *Server) acquireElicitMu(ctx context.Context) error {
 		// and close(acquired), so wait for it before unlocking.
 		go func() {
 			<-acquired
-			s.elicitMu.Unlock()
+			ss.elicitMu.Unlock()
 		}()
 		return ctx.Err()
 	}
@@ -148,12 +156,12 @@ func (s *Server) acquireElicitMu(ctx context.Context) error {
 
 // emitCancelled sends notifications/cancelled for an outbound server→client
 // request the server has abandoned (timeout or ctx cancel).
-func (s *Server) emitCancelled(id interface{}, cause error) {
+func (ss *session) emitCancelled(id interface{}, cause error) {
 	reason := "cancelled"
 	if cause != nil {
 		reason = cause.Error()
 	}
-	if err := s.SendNotification(protocol.NotificationCancelled, protocol.CancelledParams{
+	if err := ss.sendNotification(protocol.NotificationCancelled, protocol.CancelledParams{
 		RequestID: id,
 		Reason:    reason,
 	}); err != nil {

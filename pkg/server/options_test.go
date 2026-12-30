@@ -87,7 +87,7 @@ func TestServerOptionsValidation(t *testing.T) {
 	if server.registry == nil {
 		t.Error("server should have default registry when none provided")
 	}
-	if server.transport == nil {
+	if server.conn.transport == nil {
 		t.Error("server should have default transport when none provided")
 	}
 
@@ -107,7 +107,7 @@ func TestServerOptionsValidation(t *testing.T) {
 	if server.registry != customRegistry {
 		t.Error("server should use provided registry")
 	}
-	if server.transport == nil {
+	if server.conn.transport == nil {
 		t.Error("server should have default transport when none provided")
 	}
 
