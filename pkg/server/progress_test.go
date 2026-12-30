@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 // progressEmittingToolHandler is a ToolHandler that invokes ProgressReporter
 // from ctx with a fixed sequence and records what it did for test assertions.
 type progressEmittingToolHandler struct {
-	reported bool
+	reported atomic.Bool
 }
 
 func (h *progressEmittingToolHandler) ListTools(ctx context.Context) (*protocol.ListToolsResponse, error) {
@@ -29,7 +30,7 @@ func (h *progressEmittingToolHandler) CallTool(ctx context.Context, req *protoco
 	if err := r.Report(50, &total, "half"); err != nil {
 		return nil, err
 	}
-	h.reported = true
+	h.reported.Store(true)
 	return &protocol.CallToolResponse{
 		Content: []protocol.ToolContent{{Type: "text", Text: "done"}},
 	}, nil
@@ -80,12 +81,12 @@ func TestHandleRequest_ProgressReporterEmitsWhenTokenPresent(t *testing.T) {
 	// Wait briefly for the handler to run.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if tool.reported && transp.responseCount() >= 1 {
+		if tool.reported.Load() && transp.responseCount() >= 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !tool.reported {
+	if !tool.reported.Load() {
 		t.Fatal("tool handler did not run")
 	}
 
@@ -124,12 +125,12 @@ func TestHandleRequest_NoTokenMakesReporterNoop(t *testing.T) {
 	// Wait for the handler to run.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if tool.reported && transp.responseCount() >= 1 {
+		if tool.reported.Load() && transp.responseCount() >= 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !tool.reported {
+	if !tool.reported.Load() {
 		t.Fatal("tool handler did not run")
 	}
 

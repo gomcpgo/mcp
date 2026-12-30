@@ -52,6 +52,12 @@ type Error struct {
 	Data    interface{} `json:"data,omitempty"`
 }
 
+// Error makes *Error usable as a Go error. A handler that returns one has it
+// sent to the client as it is, with its code.
+func (e *Error) Error() string {
+	return e.Message
+}
+
 // MCP Protocol types. Title, Icons, and WebsiteURL are MCP 2025-11-25
 // additions to the Implementation type; older servers omit them.
 type ServerInfo struct {
@@ -117,6 +123,9 @@ type InitializeResponse struct {
 	ProtocolVersion string       `json:"protocolVersion"`
 	ServerInfo      ServerInfo   `json:"serverInfo"`
 	Capabilities    Capabilities `json:"capabilities"`
+	// Instructions is a text the client can give to the model before any
+	// tool is called.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 // Tool types
@@ -187,6 +196,22 @@ type ToolContent struct {
 	Text     string `json:"text,omitempty"`
 	Data     string `json:"data,omitempty"`
 	MimeType string `json:"mimeType,omitempty"`
+}
+
+// MarshalJSON keeps the `text` field of a text content even when the text is
+// empty. The spec requires the field, and an empty result is normal (an empty
+// file, a search with no output).
+func (c ToolContent) MarshalJSON() ([]byte, error) {
+	if c.Type == "text" {
+		return json.Marshal(struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data,omitempty"`
+			MimeType string `json:"mimeType,omitempty"`
+		}{c.Type, c.Text, c.Data, c.MimeType})
+	}
+	type plain ToolContent
+	return json.Marshal(plain(c))
 }
 
 // Resource types
@@ -339,8 +364,14 @@ type ProgressParams struct {
 
 // SupportedVersions lists protocol versions this server framework can handle.
 // Ordered latest-first; used for version negotiation during initialize.
+//
+// 2025-03-26 is served with one known gap: that version requires a receiver
+// to accept JSON-RPC batches, and the framework answers a batch with an
+// invalid-request error. Batches were removed again in 2025-06-18.
 var SupportedVersions = []string{
 	"2025-11-25",
+	"2025-06-18",
+	"2025-03-26",
 	"2024-11-05",
 }
 

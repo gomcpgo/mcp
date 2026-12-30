@@ -1,11 +1,13 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,5 +345,77 @@ func TestContextCancellation(t *testing.T) {
 
 	if err := transport.Send(resp); err == nil {
 		t.Error("Send() should return error after context cancellation")
+	}
+}
+
+// TestSendStillWorksAfterTheInputEnded is the case of a shell pipe: the input
+// ends right after the requests, and their answers must still go out.
+func TestSendStillWorksAfterTheInputEnded(t *testing.T) {
+	var out bytes.Buffer
+	transport := NewIOTransport(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), &out)
+	if err := transport.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if req := <-transport.Receive(); req == nil || req.Method != "ping" {
+		t.Fatalf("request = %+v", req)
+	}
+	if _, open := <-transport.Receive(); open {
+		t.Fatal("Receive should be closed after the input ended")
+	}
+
+	if err := transport.Send(&protocol.Response{JSONRPC: "2.0", ID: 1, Result: struct{}{}}); err != nil {
+		t.Fatalf("Send after the input ended: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != `{"jsonrpc":"2.0","id":1,"result":{}}` {
+		t.Errorf("output = %s", got)
+	}
+
+	_ = transport.Stop(context.Background())
+	if err := transport.Send(&protocol.Response{JSONRPC: "2.0", ID: 2}); err == nil {
+		t.Error("Send should fail after Stop")
+	}
+}
+
+// TestBadLinesAreRejectedAndReadingGoesOn guards against the endless loop
+// that one malformed line used to cause.
+func TestBadLinesAreRejectedAndReadingGoesOn(t *testing.T) {
+	input := "{not json\n" +
+		`[{"jsonrpc":"2.0","id":7,"method":"ping"}]` + "\n" +
+		`{"jsonrpc":"1.0","id":8,"method":"ping"}` + "\n" +
+		"\n" +
+		`{"jsonrpc":"2.0","id":9,"method":"ping"}` + "\n"
+	var out bytes.Buffer
+	transport := NewIOTransport(strings.NewReader(input), &out)
+	if err := transport.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	select {
+	case req := <-transport.Receive():
+		if req == nil || fmtID(req.ID) != "9" {
+			t.Fatalf("want the request with id 9, got %+v", req)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the valid request after the bad lines did not arrive")
+	}
+	if _, open := <-transport.Receive(); open {
+		t.Fatal("Receive should be closed after the input ended")
+	}
+
+	var codes []int
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var answer struct {
+			ID    interface{}     `json:"id"`
+			Error *protocol.Error `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &answer); err != nil || answer.Error == nil || answer.ID != nil {
+			t.Fatalf("want an error answer with a null id, got %q", line)
+		}
+		codes = append(codes, answer.Error.Code)
+	}
+	want := []int{protocol.ParseError, protocol.InvalidRequest, protocol.InvalidRequest}
+	if fmt.Sprint(codes) != fmt.Sprint(want) {
+		t.Errorf("error codes = %v, want %v", codes, want)
 	}
 }

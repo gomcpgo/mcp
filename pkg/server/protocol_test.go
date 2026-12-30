@@ -1,0 +1,366 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gomcpgo/mcp/pkg/handler"
+	"github.com/gomcpgo/mcp/pkg/mcptest"
+	"github.com/gomcpgo/mcp/pkg/protocol"
+	"github.com/gomcpgo/mcp/pkg/server"
+	"github.com/gomcpgo/mcp/pkg/transport"
+)
+
+// These tests talk to a whole server over the protocol, the way a client
+// does.
+
+type testTools struct{}
+
+func (testTools) ListTools(ctx context.Context) (*protocol.ListToolsResponse, error) {
+	return &protocol.ListToolsResponse{Tools: []protocol.Tool{{
+		Name:        "echo",
+		Description: "Returns its text",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+	}}}, nil
+}
+
+func (testTools) CallTool(ctx context.Context, req *protocol.CallToolRequest) (*protocol.CallToolResponse, error) {
+	text := func(s string) (*protocol.CallToolResponse, error) {
+		return &protocol.CallToolResponse{Content: []protocol.ToolContent{{Type: "text", Text: s}}}, nil
+	}
+	switch req.Name {
+	case "echo":
+		s, _ := req.Arguments["text"].(string)
+		return text(s)
+	case "empty":
+		return text("")
+	case "fail":
+		return nil, errors.New("upstream said no")
+	case "panic":
+		var m map[string]int
+		m["x"] = 1
+		return text("not reached")
+	case "nil":
+		return nil, nil
+	case "slow":
+		time.Sleep(200 * time.Millisecond)
+		return text("slow done")
+	case "wait":
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return text("was not cancelled")
+		}
+	}
+	return nil, &protocol.Error{Code: protocol.InvalidParams, Message: "Unknown tool: " + req.Name}
+}
+
+func toolOptions() server.Options {
+	registry := handler.NewHandlerRegistry()
+	registry.RegisterToolHandler(testTools{})
+	return server.Options{Name: "test-server", Version: "1.0.0", Registry: registry}
+}
+
+// rpcCode returns the JSON-RPC code of err, or 0 when err is not an error
+// answer of the server.
+func rpcCode(err error) int {
+	var rpcErr *protocol.Error
+	if errors.As(err, &rpcErr) {
+		return rpcErr.Code
+	}
+	return 0
+}
+
+func TestClientHandshakeListAndCall(t *testing.T) {
+	client := mcptest.NewClient(t, toolOptions())
+
+	init, err := client.Initialize()
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if init.ServerInfo.Name != "test-server" || init.ProtocolVersion != protocol.Version {
+		t.Errorf("initialize answer = %+v", init)
+	}
+
+	tools, err := client.ListTools()
+	if err != nil || len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("ListTools = %+v, %v", tools, err)
+	}
+
+	result, err := client.CallTool("echo", map[string]interface{}{"text": "hello"})
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if result.IsError || len(result.Content) != 1 || result.Content[0].Text != "hello" {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestInstructionsAreSentOnInitialize(t *testing.T) {
+	options := toolOptions()
+	options.Instructions = "Read the guide first."
+	init, err := mcptest.NewClient(t, options).Initialize()
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if init.Instructions != "Read the guide first." {
+		t.Errorf("Instructions = %q", init.Instructions)
+	}
+
+	// Without the option the field is left out.
+	raw, err := mcptest.NewClient(t, toolOptions()).Call(protocol.MethodInitialize, map[string]interface{}{})
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	if strings.Contains(string(raw), "instructions") {
+		t.Errorf("initialize answer has instructions though none were set: %s", raw)
+	}
+}
+
+func TestOlderProtocolVersionsAreAccepted(t *testing.T) {
+	for _, version := range []string{"2025-06-18", "2025-03-26", "2024-11-05"} {
+		raw, err := mcptest.NewClient(t, toolOptions()).Call(protocol.MethodInitialize,
+			map[string]interface{}{"protocolVersion": version})
+		if err != nil {
+			t.Fatalf("initialize %s: %v", version, err)
+		}
+		var init protocol.InitializeResponse
+		if err := json.Unmarshal(raw, &init); err != nil {
+			t.Fatal(err)
+		}
+		if init.ProtocolVersion != version {
+			t.Errorf("asked for %s, got %s", version, init.ProtocolVersion)
+		}
+	}
+}
+
+func TestEmptyTextResultKeepsItsTextField(t *testing.T) {
+	raw, err := mcptest.NewClient(t, toolOptions()).Call(protocol.MethodToolsCall,
+		map[string]interface{}{"name": "empty"})
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	if want := `{"content":[{"type":"text","text":""}]}`; string(raw) != want {
+		t.Errorf("result = %s, want %s", raw, want)
+	}
+}
+
+func TestFailedToolIsAResultWithIsError(t *testing.T) {
+	result, err := mcptest.NewClient(t, toolOptions()).CallTool("fail", nil)
+	if err != nil {
+		t.Fatalf("a failed tool must not be a protocol error, got: %v", err)
+	}
+	if !result.IsError || len(result.Content) != 1 || result.Content[0].Text != "upstream said no" {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestProtocolErrorOfAHandlerKeepsItsCode(t *testing.T) {
+	_, err := mcptest.NewClient(t, toolOptions()).CallTool("no_such_tool", nil)
+	if rpcCode(err) != protocol.InvalidParams {
+		t.Errorf("error = %v, want code %d", err, protocol.InvalidParams)
+	}
+	if err == nil || err.Error() != "Unknown tool: no_such_tool" {
+		t.Errorf("message = %v", err)
+	}
+}
+
+func TestErrorCodes(t *testing.T) {
+	client := mcptest.NewClient(t, toolOptions())
+	tests := []struct {
+		name   string
+		method string
+		params interface{}
+		want   int
+	}{
+		{"unknown method", "no/such", nil, protocol.MethodNotFound},
+		{"capability that is not offered", protocol.MethodResourcesRead, map[string]string{"uri": "x"}, protocol.MethodNotFound},
+		{"params of the wrong type", protocol.MethodToolsCall, "oops", protocol.InvalidParams},
+		{"missing params", protocol.MethodToolsCall, nil, protocol.InvalidParams},
+		{"unknown log level", protocol.MethodLoggingSetLevel, map[string]string{"level": "loud"}, protocol.InvalidParams},
+		{"handler returned nothing", protocol.MethodToolsCall, map[string]string{"name": "nil"}, protocol.InternalError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := client.Call(tt.method, tt.params)
+			if rpcCode(err) != tt.want {
+				t.Errorf("error = %v, want code %d", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPanicInAHandlerDoesNotStopTheServer(t *testing.T) {
+	client := mcptest.NewClient(t, toolOptions())
+
+	_, err := client.CallTool("panic", nil)
+	if rpcCode(err) != protocol.InternalError {
+		t.Fatalf("error = %v, want code %d", err, protocol.InternalError)
+	}
+
+	result, err := client.CallTool("echo", map[string]interface{}{"text": "still here"})
+	if err != nil || result.Content[0].Text != "still here" {
+		t.Errorf("call after the panic = %+v, %v", result, err)
+	}
+}
+
+// runOnInput runs a server on the given input, which ends right after its
+// last line, and returns the messages the server wrote, by id. Run must
+// return on its own, the test fails if it does not.
+func runOnInput(t *testing.T, options server.Options, input string) map[string]map[string]interface{} {
+	t.Helper()
+	var output bytes.Buffer
+	options.Transport = transport.NewIOTransport(strings.NewReader(input), &output)
+	srv := server.New(options)
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Run() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not stop after its input ended")
+	}
+
+	messages := map[string]map[string]interface{}{}
+	for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var msg map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			t.Fatalf("server wrote a line that is not JSON: %q", line)
+		}
+		id, _ := json.Marshal(msg["id"])
+		messages[string(id)] = msg
+	}
+	return messages
+}
+
+const (
+	initializeLine = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"c","version":"1"},"capabilities":{}}}` + "\n"
+	pingLine       = `{"jsonrpc":"2.0","id":9,"method":"ping"}` + "\n"
+)
+
+func callLine(id, tool string) string {
+	return `{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"` + tool + `","arguments":{}}}` + "\n"
+}
+
+func TestAnswersAreSentWhenTheInputEndsRightAway(t *testing.T) {
+	messages := runOnInput(t, toolOptions(), initializeLine+callLine("2", "slow"))
+
+	if messages["1"]["result"] == nil {
+		t.Errorf("no answer to initialize: %v", messages)
+	}
+	if messages["2"]["result"] == nil {
+		t.Errorf("no answer to the slow call: %v", messages)
+	}
+}
+
+func TestBadLineIsAnsweredAndReadingGoesOn(t *testing.T) {
+	messages := runOnInput(t, toolOptions(), "{this is not json\n"+`[{"jsonrpc":"2.0","id":7,"method":"ping"}]`+"\n"+pingLine)
+
+	rejected, _ := messages["null"]["error"].(map[string]interface{})
+	if rejected == nil {
+		t.Fatalf("no error answer with a null id: %v", messages)
+	}
+	if messages["9"]["result"] == nil {
+		t.Errorf("the ping after the bad lines was not answered: %v", messages)
+	}
+}
+
+func TestInputThatEndsInsideAMessageStopsTheServer(t *testing.T) {
+	messages := runOnInput(t, toolOptions(), pingLine+`{"jsonrpc":"2.0","id":2,"meth`)
+
+	if messages["9"]["result"] == nil {
+		t.Errorf("the ping was not answered: %v", messages)
+	}
+	rejected, _ := messages["null"]["error"].(map[string]interface{})
+	if rejected == nil || rejected["code"] != float64(protocol.ParseError) {
+		t.Errorf("the cut-off message was not answered with a parse error: %v", messages)
+	}
+}
+
+func TestCancelRightAfterItsRequestIsNotLost(t *testing.T) {
+	start := time.Now()
+	messages := runOnInput(t, toolOptions(), callLine("5", "wait")+
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}`+"\n")
+
+	if _, answered := messages["5"]; answered {
+		t.Errorf("a cancelled request was answered: %v", messages["5"])
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("the cancel did not reach the handler, the call ran for %v", elapsed)
+	}
+}
+
+// lockedBuffer lets the test read the log while goroutines may still write.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	captured := &lockedBuffer{}
+	log.SetOutput(captured)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return captured
+}
+
+const secretCall = `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"TOP-SECRET-CONTENT"}}}` + "\n"
+
+func TestLogHasOneLinePerRequestAndNoPayload(t *testing.T) {
+	t.Setenv("MCP_LOG_PAYLOADS", "")
+	captured := captureLog(t)
+
+	runOnInput(t, toolOptions(), secretCall+callLine("4", "fail"))
+
+	logged := captured.String()
+	if strings.Contains(logged, "TOP-SECRET-CONTENT") {
+		t.Errorf("the log holds the arguments or the result of a call:\n%s", logged)
+	}
+	if !strings.Contains(logged, "MCP tools/call echo: ok") {
+		t.Errorf("no line for the echo call:\n%s", logged)
+	}
+	if !strings.Contains(logged, "MCP tools/call fail: tool error") {
+		t.Errorf("no line for the failed call:\n%s", logged)
+	}
+	if strings.Contains(logged, "upstream said no") {
+		t.Errorf("the log holds the text of a tool error:\n%s", logged)
+	}
+}
+
+func TestLogHasPayloadsWhenAskedFor(t *testing.T) {
+	t.Setenv("MCP_LOG_PAYLOADS", "1")
+	captured := captureLog(t)
+
+	runOnInput(t, toolOptions(), secretCall)
+
+	if logged := captured.String(); strings.Count(logged, "TOP-SECRET-CONTENT") < 2 {
+		t.Errorf("want the request and the answer in the log, got:\n%s", logged)
+	}
+}

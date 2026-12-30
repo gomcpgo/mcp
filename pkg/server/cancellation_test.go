@@ -258,3 +258,23 @@ func TestRequestTracker_Concurrent(t *testing.T) {
 
 	wg.Wait()
 }
+
+// TestRequestTracker_StringAndNumberIDsDiffer: the ids "1" and 1 are two
+// requests, and a cancel for one must not touch the other.
+func TestRequestTracker_StringAndNumberIDsDiffer(t *testing.T) {
+	tracker := newRequestTracker()
+	_, cancelString := tracker.register(context.Background(), "1")
+	defer cancelString()
+	_, cancelNumber := tracker.register(context.Background(), float64(1))
+	defer cancelNumber()
+
+	if !tracker.cancel(float64(1)) {
+		t.Fatal("cancel of the number id found nothing")
+	}
+	if !tracker.wasCancelled(float64(1)) {
+		t.Error("the number id should be cancelled")
+	}
+	if tracker.wasCancelled("1") {
+		t.Error("the string id was cancelled together with the number id")
+	}
+}

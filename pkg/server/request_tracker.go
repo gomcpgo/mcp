@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"sync"
 )
 
@@ -10,8 +9,8 @@ import (
 // notifications/cancelled messages can cancel the matching handler's context
 // and so that handleRequest can suppress responses for cancelled requests.
 //
-// Keys are the request IDs normalized via fmt.Sprintf("%v", id). JSON-RPC
-// allows string or number IDs; this matches the client-side normalization.
+// Keys are the request IDs normalized via trackerKey. JSON-RPC allows string
+// or number IDs.
 type requestTracker struct {
 	mu      sync.Mutex
 	entries map[string]*trackerEntry
@@ -36,7 +35,7 @@ func (t *requestTracker) register(parent context.Context, id interface{}) (conte
 	ctx, cancel := context.WithCancel(parent)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.entries[fmt.Sprintf("%v", id)] = &trackerEntry{cancel: cancel}
+	t.entries[trackerKey(id)] = &trackerEntry{cancel: cancel}
 	return ctx, cancel
 }
 
@@ -45,7 +44,7 @@ func (t *requestTracker) register(parent context.Context, id interface{}) (conte
 // eventually returns. Returns true if a tracked entry was cancelled.
 func (t *requestTracker) cancel(id interface{}) bool {
 	t.mu.Lock()
-	entry, ok := t.entries[fmt.Sprintf("%v", id)]
+	entry, ok := t.entries[trackerKey(id)]
 	if !ok {
 		t.mu.Unlock()
 		return false
@@ -64,7 +63,7 @@ func (t *requestTracker) cancel(id interface{}) bool {
 func (t *requestTracker) wasCancelled(id interface{}) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	entry, ok := t.entries[fmt.Sprintf("%v", id)]
+	entry, ok := t.entries[trackerKey(id)]
 	if !ok {
 		return false
 	}
@@ -76,5 +75,5 @@ func (t *requestTracker) wasCancelled(id interface{}) bool {
 func (t *requestTracker) unregister(id interface{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.entries, fmt.Sprintf("%v", id))
+	delete(t.entries, trackerKey(id))
 }

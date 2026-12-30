@@ -15,8 +15,11 @@ type Options struct {
 	Version    string
 	Icons      []protocol.Icon
 	WebsiteURL string
-	Registry   *handler.HandlerRegistry
-	Transport  transport.Transport
+	// Instructions is sent in the answer to initialize. The client can give
+	// it to the model before any tool is called.
+	Instructions string
+	Registry     *handler.HandlerRegistry
+	Transport    transport.Transport
 }
 
 // Option is a function that can be used to configure the server

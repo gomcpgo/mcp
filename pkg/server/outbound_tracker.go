@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -10,9 +11,9 @@ import (
 
 // outboundTracker correlates a server-initiated request's ID with the
 // response channel the caller is blocked on. Used by Server.Elicit and any
-// future server→client request methods. Keys are normalised via
-// fmt.Sprintf("%v", id) so a tracker registered with int64 matches a
-// response whose ID arrived as float64 after JSON round-trip.
+// future server→client request methods. Keys are normalised via trackerKey
+// so a tracker registered with int64 matches a response whose ID arrived as
+// float64 after JSON round-trip.
 type outboundTracker struct {
 	counter int64
 
@@ -83,6 +84,12 @@ func (t *outboundTracker) cancel(id interface{}) {
 	close(ch)
 }
 
+// trackerKey is the map key for a JSON-RPC id. A string id is quoted so that
+// the string "1" and the number 1 are two different ids, and numbers go
+// through %v so that an int64 matches the float64 it becomes on the wire.
 func trackerKey(id interface{}) string {
+	if s, ok := id.(string); ok {
+		return strconv.Quote(s)
+	}
 	return fmt.Sprintf("%v", id)
 }

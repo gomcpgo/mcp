@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,21 +14,31 @@ import (
 	"github.com/gomcpgo/mcp/pkg/protocol"
 )
 
+// StdioTransport speaks MCP over a reader and a writer, one JSON message per
+// line. It is normally standard input and output.
 type StdioTransport struct {
-	encoder   *json.Encoder
 	reader    *bufio.Reader
 	requests  chan *protocol.Request
 	responses chan *protocol.Response
 	errors    chan error
 	done      chan struct{}
-	mu        sync.RWMutex
-	isClosed  bool
+	stopOnce  sync.Once
+
+	// writeMu keeps the messages of two goroutines from mixing.
+	writeMu sync.Mutex
+	encoder *json.Encoder
 }
 
 func NewStdioTransport() *StdioTransport {
+	return NewIOTransport(os.Stdin, os.Stdout)
+}
+
+// NewIOTransport is the stdio transport over any reader and writer, for
+// example two pipes in a test.
+func NewIOTransport(r io.Reader, w io.Writer) *StdioTransport {
 	return &StdioTransport{
-		encoder:   json.NewEncoder(os.Stdout),
-		reader:    bufio.NewReader(os.Stdin),
+		reader:    bufio.NewReader(r),
+		encoder:   json.NewEncoder(w),
 		requests:  make(chan *protocol.Request),
 		responses: make(chan *protocol.Response),
 		errors:    make(chan error),
@@ -36,55 +47,47 @@ func NewStdioTransport() *StdioTransport {
 }
 
 func (t *StdioTransport) Start(ctx context.Context) error {
-	go t.readLoop(ctx)
+	go t.readLoop()
+	go func() {
+		select {
+		case <-ctx.Done():
+			t.Stop(ctx)
+		case <-t.done:
+		}
+	}()
 	return nil
 }
 
+// Stop closes the transport for writing. The end of the input does not stop
+// it: Receive and Responses are closed then, and answers can still be sent
+// until Stop is called.
 func (t *StdioTransport) Stop(_ context.Context) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if !t.isClosed {
-		t.isClosed = true
-		close(t.done)
-		close(t.requests)
-		close(t.responses)
-		close(t.errors)
-	}
+	t.stopOnce.Do(func() { close(t.done) })
 	return nil
 }
 
 func (t *StdioTransport) Send(response *protocol.Response) error {
-	t.mu.RLock()
-	if t.isClosed {
-		t.mu.RUnlock()
-		return fmt.Errorf("transport is closed")
-	}
-	t.mu.RUnlock()
-
-	return t.encoder.Encode(response)
+	return t.write(response)
 }
 
 func (t *StdioTransport) SendNotification(notification *protocol.Notification) error {
-	t.mu.RLock()
-	if t.isClosed {
-		t.mu.RUnlock()
-		return fmt.Errorf("transport is closed")
-	}
-	t.mu.RUnlock()
-
-	return t.encoder.Encode(notification)
+	return t.write(notification)
 }
 
 func (t *StdioTransport) SendRequest(request *protocol.Request) error {
-	t.mu.RLock()
-	if t.isClosed {
-		t.mu.RUnlock()
-		return fmt.Errorf("transport is closed")
-	}
-	t.mu.RUnlock()
+	return t.write(request)
+}
 
-	return t.encoder.Encode(request)
+func (t *StdioTransport) write(message interface{}) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+
+	select {
+	case <-t.done:
+		return fmt.Errorf("transport is closed")
+	default:
+	}
+	return t.encoder.Encode(message)
 }
 
 func (t *StdioTransport) Receive() <-chan *protocol.Request {
@@ -99,108 +102,100 @@ func (t *StdioTransport) Errors() <-chan error {
 	return t.errors
 }
 
-// readLoop reads JSON-encoded messages off stdin one at a time. Each message
-// is routed by shape — presence of a `method` key marks it as a request or
-// notification bound for the requests channel; presence of `result`/`error`
-// marks it as a response bound for the responses channel. Routing by shape
-// rather than structural heuristics keeps us spec-faithful: a well-formed
-// response never carries a method, and a well-formed request/notification
-// always does.
-func (t *StdioTransport) readLoop(ctx context.Context) {
-	defer t.Stop(ctx)
-
-	dec := json.NewDecoder(t.reader)
+// readLoop reads one message per line until the input ends, then closes the
+// two inbound channels. A line that is not a valid message is answered with
+// an error and reading goes on with the next line.
+func (t *StdioTransport) readLoop() {
+	defer close(t.requests)
+	defer close(t.responses)
 
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.done:
-			return
-		default:
-		}
-
-		var raw json.RawMessage
-		err := dec.Decode(&raw)
-
-		if err == io.EOF {
+		line, err := t.reader.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 && !t.route(line) {
 			return
 		}
-
-		t.mu.RLock()
-		isClosed := t.isClosed
-		t.mu.RUnlock()
-		if isClosed {
-			return
-		}
-
 		if err != nil {
-			t.sendError(ctx, fmt.Errorf("decode error: %w", err))
-			continue
-		}
-
-		// Peek at the keys to decide routing. Using a small envelope
-		// avoids a full decode-and-reflect.
-		var peek struct {
-			JSONRPC string          `json:"jsonrpc"`
-			Method  *string         `json:"method,omitempty"`
-			Result  json.RawMessage `json:"result,omitempty"`
-			Error   json.RawMessage `json:"error,omitempty"`
-		}
-		if err := json.Unmarshal(raw, &peek); err != nil {
-			t.sendError(ctx, fmt.Errorf("decode envelope: %w", err))
-			continue
-		}
-
-		if peek.JSONRPC != "2.0" {
-			t.sendError(ctx, fmt.Errorf("invalid JSON-RPC version: %s", peek.JSONRPC))
-			continue
-		}
-
-		if peek.Method != nil {
-			var request protocol.Request
-			if err := json.Unmarshal(raw, &request); err != nil {
-				t.sendError(ctx, fmt.Errorf("decode request: %w", err))
-				continue
+			if err != io.EOF {
+				t.reportError(fmt.Errorf("read error: %w", err))
 			}
-			select {
-			case t.requests <- &request:
-			case <-ctx.Done():
-				return
-			case <-t.done:
-				return
-			}
-			continue
-		}
-
-		// No method → response (must have result or error).
-		if len(peek.Result) == 0 && len(peek.Error) == 0 {
-			t.sendError(ctx, fmt.Errorf("message has no method, result, or error"))
-			continue
-		}
-
-		var response protocol.Response
-		if err := json.Unmarshal(raw, &response); err != nil {
-			t.sendError(ctx, fmt.Errorf("decode response: %w", err))
-			continue
-		}
-		select {
-		case t.responses <- &response:
-		case <-ctx.Done():
-			return
-		case <-t.done:
 			return
 		}
 	}
 }
 
-// sendError pushes err onto the errors channel if a receiver is ready,
-// otherwise logs it. Mirrors the prior readLoop's behaviour.
-func (t *StdioTransport) sendError(ctx context.Context, err error) {
+// route hands one message to the requests or the responses channel. A
+// message with a `method` key is a request or a notification, one with
+// `result` or `error` is a response to a request the server sent. It returns
+// false when the transport was stopped.
+func (t *StdioTransport) route(line []byte) bool {
+	var peek struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Method  *string         `json:"method"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(line, &peek); err != nil {
+		code := protocol.ParseError
+		if json.Valid(line) {
+			// Valid JSON of the wrong shape, for example a batch array.
+			code = protocol.InvalidRequest
+		}
+		t.reject(code, fmt.Errorf("decode error: %w", err))
+		return true
+	}
+	if peek.JSONRPC != "2.0" {
+		t.reject(protocol.InvalidRequest, fmt.Errorf("invalid JSON-RPC version: %q", peek.JSONRPC))
+		return true
+	}
+
+	if peek.Method != nil {
+		var request protocol.Request
+		if err := json.Unmarshal(line, &request); err != nil {
+			t.reject(protocol.InvalidRequest, fmt.Errorf("decode request: %w", err))
+			return true
+		}
+		select {
+		case t.requests <- &request:
+			return true
+		case <-t.done:
+			return false
+		}
+	}
+
+	if len(peek.Result) == 0 && len(peek.Error) == 0 {
+		t.reject(protocol.InvalidRequest, fmt.Errorf("message has no method, result, or error"))
+		return true
+	}
+	var response protocol.Response
+	if err := json.Unmarshal(line, &response); err != nil {
+		t.reject(protocol.InvalidRequest, fmt.Errorf("decode response: %w", err))
+		return true
+	}
+	select {
+	case t.responses <- &response:
+		return true
+	case <-t.done:
+		return false
+	}
+}
+
+// reject answers a message that could not be read. The id of such a message
+// is not known, so the answer carries a null id as JSON-RPC asks.
+func (t *StdioTransport) reject(code int, err error) {
+	t.reportError(err)
+	if sendErr := t.write(&protocol.Response{
+		JSONRPC: "2.0",
+		Error:   &protocol.Error{Code: code, Message: err.Error()},
+	}); sendErr != nil {
+		log.Printf("transport: could not answer a bad message: %v", sendErr)
+	}
+}
+
+// reportError pushes err onto the errors channel if a receiver is ready,
+// otherwise logs it.
+func (t *StdioTransport) reportError(err error) {
 	select {
 	case t.errors <- err:
-	case <-ctx.Done():
-	case <-t.done:
 	default:
 		log.Printf("transport: %v", err)
 	}

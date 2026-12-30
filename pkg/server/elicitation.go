@@ -8,14 +8,16 @@ import (
 	"log"
 	"time"
 
+	"github.com/gomcpgo/mcp/pkg/handler"
 	"github.com/gomcpgo/mcp/pkg/protocol"
 )
 
 // ErrElicitationNotSupported is returned by Server.Elicit when the connected
 // client did not advertise the `elicitation` capability during initialize.
 // Handlers that depend on elicitation should surface this to the LLM rather
-// than silently substituting defaults.
-var ErrElicitationNotSupported = errors.New("elicitation not supported by client")
+// than silently substituting defaults. It is the same value as
+// handler.ErrElicitationNotSupported, so errors.Is works with either.
+var ErrElicitationNotSupported = handler.ErrElicitationNotSupported
 
 // serverElicitor adapts *Server to the handler.Elicitor interface so the
 // request dispatcher can inject the Server's Elicit method into handler ctx

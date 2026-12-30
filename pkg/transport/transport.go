@@ -27,7 +27,8 @@ type Transport interface {
 	SendRequest(request *protocol.Request) error
 
 	// Receive returns a channel that provides incoming requests and
-	// notifications from the client.
+	// notifications from the client. It is closed when the input has ended.
+	// The server can still send after that, until Stop.
 	Receive() <-chan *protocol.Request
 
 	// Responses returns a channel that provides incoming responses to
