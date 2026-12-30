@@ -388,3 +388,49 @@ func TestLogHasPayloadsWhenAskedFor(t *testing.T) {
 		t.Errorf("want the request and the answer in the log, got:\n%s", logged)
 	}
 }
+
+type greetArgs struct {
+	Name  string `json:"name" description:"Who to greet"`
+	Times int    `json:"times,omitempty"`
+}
+
+func TestTypedToolOverTheProtocol(t *testing.T) {
+	tools := handler.NewTools()
+	handler.AddTool(tools, protocol.Tool{Name: "greet", Description: "Greets"},
+		func(ctx context.Context, args greetArgs) (*protocol.CallToolResponse, error) {
+			text := strings.TrimSpace(strings.Repeat("hello "+args.Name+" ", args.Times+1))
+			return &protocol.CallToolResponse{Content: []protocol.ToolContent{{Type: "text", Text: text}}}, nil
+		})
+	registry := handler.NewHandlerRegistry()
+	registry.RegisterToolHandler(tools)
+	client := mcptest.NewClient(t, server.Options{Name: "typed", Version: "1.0.0", Registry: registry})
+
+	listed, err := client.ListTools()
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListTools = %+v, %v", listed, err)
+	}
+	wantSchema := `{"properties":{"name":{"description":"Who to greet","type":"string"},"times":{"type":"integer"}},"required":["name"],"type":"object"}`
+	if string(listed[0].InputSchema) != wantSchema {
+		t.Errorf("schema = %s\nwant     %s", listed[0].InputSchema, wantSchema)
+	}
+
+	result, err := client.CallTool("greet", map[string]interface{}{"name": "ann", "times": 1})
+	if err != nil || result.IsError || result.Content[0].Text != "hello ann hello ann" {
+		t.Errorf("call = %+v, %v", result, err)
+	}
+
+	// Arguments that do not fit come back as a tool result the model can read.
+	result, err = client.CallTool("greet", map[string]interface{}{"name": "ann", "times": "two"})
+	if err != nil {
+		t.Fatalf("bad arguments must not be a protocol error, got: %v", err)
+	}
+	want := `invalid arguments for tool "greet": argument "times" must be an integer, got a string`
+	if !result.IsError || result.Content[0].Text != want {
+		t.Errorf("result = %+v\nwant error text %s", result, want)
+	}
+
+	// An unknown tool is a protocol error.
+	if _, err := client.CallTool("nope", nil); rpcCode(err) != protocol.InvalidParams {
+		t.Errorf("unknown tool: error = %v, want code %d", err, protocol.InvalidParams)
+	}
+}
