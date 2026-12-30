@@ -47,6 +47,7 @@ func New(options Options) *Server {
 	if options.Instructions != "" {
 		defaultOpts.Instructions = options.Instructions
 	}
+	defaultOpts.ToolsListChanged = options.ToolsListChanged
 	if options.Registry != nil {
 		defaultOpts.Registry = options.Registry
 	}

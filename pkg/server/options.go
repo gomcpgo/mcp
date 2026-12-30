@@ -18,39 +18,12 @@ type Options struct {
 	// Instructions is sent in the answer to initialize. The client can give
 	// it to the model before any tool is called.
 	Instructions string
-	Registry     *handler.HandlerRegistry
-	Transport    transport.Transport
-}
-
-// Option is a function that can be used to configure the server
-type Option func(*Options)
-
-// WithName sets the server name
-func WithName(name string) Option {
-	return func(o *Options) {
-		o.Name = name
-	}
-}
-
-// WithVersion sets the server version
-func WithVersion(version string) Option {
-	return func(o *Options) {
-		o.Version = version
-	}
-}
-
-// WithRegistry sets the handler registry
-func WithRegistry(registry *handler.HandlerRegistry) Option {
-	return func(o *Options) {
-		o.Registry = registry
-	}
-}
-
-// WithTransport sets the transport
-func WithTransport(transport transport.Transport) Option {
-	return func(o *Options) {
-		o.Transport = transport
-	}
+	// ToolsListChanged tells the client that the list of tools can change
+	// while the server runs. Set it when the server sends
+	// protocol.NotificationToolsListChanged with SendNotification.
+	ToolsListChanged bool
+	Registry         *handler.HandlerRegistry
+	Transport        transport.Transport
 }
 
 // DefaultOptions returns the default server options

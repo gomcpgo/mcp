@@ -302,6 +302,11 @@ const (
 	// in-flight request and the recipient should stop processing it.
 	NotificationCancelled = "notifications/cancelled"
 
+	// NotificationToolsListChanged is the notification a server sends when
+	// its list of tools has changed. The server has to declare the
+	// capability for it: server.Options.ToolsListChanged.
+	NotificationToolsListChanged = "notifications/tools/list_changed"
+
 	// NotificationProgress is the MCP 2025-11-25 notifications/progress
 	// message the server emits to report progress for a long-running
 	// request that was invoked with a `_meta.progressToken`.

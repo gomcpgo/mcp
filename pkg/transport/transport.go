@@ -38,16 +38,3 @@ type Transport interface {
 	// Errors returns a channel that provides transport errors
 	Errors() <-chan error
 }
-
-// Options holds configuration for transports
-type Options struct {
-	// Add common transport options here
-}
-
-// TransportType identifies different transport implementations
-type TransportType string
-
-const (
-	TypeStdio TransportType = "stdio"
-	TypeSSE   TransportType = "sse"
-)

@@ -5,15 +5,6 @@ import (
 	"github.com/gomcpgo/mcp/pkg/protocol"
 )
 
-// Handler is the base interface that all MCP handlers must implement
-type Handler interface {
-	// Initialize handles server initialization
-	Initialize(ctx context.Context, req *protocol.InitializeRequest) (*protocol.InitializeResponse, error)
-
-	// HandleRequest processes incoming requests
-	HandleRequest(ctx context.Context, method string, params []byte) (interface{}, error)
-}
-
 // ToolHandler handles tool-related operations
 type ToolHandler interface {
 	// ListTools returns available tools

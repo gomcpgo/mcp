@@ -150,6 +150,26 @@ func TestInstructionsAreSentOnInitialize(t *testing.T) {
 	}
 }
 
+func TestToolsListChangedIsDeclaredWhenAskedFor(t *testing.T) {
+	init, err := mcptest.NewClient(t, toolOptions()).Initialize()
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if init.Capabilities.Tools == nil || init.Capabilities.Tools.ListChanged {
+		t.Errorf("listChanged is declared though it was not asked for: %+v", init.Capabilities.Tools)
+	}
+
+	options := toolOptions()
+	options.ToolsListChanged = true
+	init, err = mcptest.NewClient(t, options).Initialize()
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if init.Capabilities.Tools == nil || !init.Capabilities.Tools.ListChanged {
+		t.Errorf("listChanged is not declared: %+v", init.Capabilities.Tools)
+	}
+}
+
 func TestOlderProtocolVersionsAreAccepted(t *testing.T) {
 	for _, version := range []string{"2025-06-18", "2025-03-26", "2024-11-05"} {
 		raw, err := mcptest.NewClient(t, toolOptions()).Call(protocol.MethodInitialize,

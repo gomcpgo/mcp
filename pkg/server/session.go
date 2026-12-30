@@ -434,7 +434,11 @@ func (ss *session) handleInitialize(params json.RawMessage) (*protocol.Initializ
 		Logging: &protocol.LoggingInfo{},
 	}
 	if registry.HasToolHandler() {
-		capabilities.Tools = &protocol.ToolsInfo{}
+		// A connection without a transport (a single HTTP request) can not
+		// be sent the notification, so it is not promised one.
+		capabilities.Tools = &protocol.ToolsInfo{
+			ListChanged: options.ToolsListChanged && ss.transport != nil,
+		}
 	}
 	if registry.HasResourceHandler() {
 		capabilities.Resources = &protocol.ResourcesInfo{}

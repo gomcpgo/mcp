@@ -96,6 +96,20 @@ func TestHTTPInitializeListAndCall(t *testing.T) {
 	}
 }
 
+// Over HTTP without a stream the server can not send the notification, so it
+// must not promise one.
+func TestHTTPDoesNotDeclareToolsListChanged(t *testing.T) {
+	options := toolOptions()
+	options.ToolsListChanged = true
+	ts := httptest.NewServer(server.New(options).HTTPHandler())
+	defer ts.Close()
+
+	_, body := post(t, ts, strings.TrimSpace(initializeLine), nil)
+	if strings.Contains(body, "listChanged") {
+		t.Errorf("listChanged is declared over HTTP: %s", body)
+	}
+}
+
 func TestHTTPContextOfTheRequestReachesTheHandler(t *testing.T) {
 	ts := newHTTPServer(t)
 
