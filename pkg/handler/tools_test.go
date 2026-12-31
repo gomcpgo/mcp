@@ -18,7 +18,7 @@ type searchFilter struct {
 type searchArgs struct {
 	Query   string            `json:"query" description:"What to search for"`
 	Limit   int               `json:"limit,omitempty" description:"Maximum number of results"`
-	Sort    string            `json:"sort,omitempty" enum:"new,top"`
+	Sort    string            `json:"sort,omitempty" enum:"new, top"`
 	Tags    []string          `json:"tags,omitempty"`
 	Exact   bool              `json:"exact,omitempty"`
 	Score   float64           `json:"score,omitempty"`
@@ -162,6 +162,7 @@ func TestCallToolRefusesArgumentsThatDoNotFit(t *testing.T) {
 		{"unknown argument", `{"query": "go", "limt": 5}`, `unknown argument "limt", the known ones are: exact, extra, filter, labels, limit, query, score, sort, tags`},
 		{"wrong type inside an array", `{"query": "go", "tags": ["a", 7]}`, `argument "tags[1]" must be a string, got a number`},
 		{"required one missing in a nested object", `{"query": "go", "filter": {}}`, `argument "filter.author" is required`},
+		{"integer that JSON does not carry exactly", `{"query": "go", "limit": 9007199254740993}`, `argument "limit" is out of range, an integer argument must be between -9007199254740991 and 9007199254740991`},
 		{"wrong type in a map", `{"query": "go", "labels": {"k": 1}}`, `argument "labels.k" must be a string, got a number`},
 	}
 	for _, tt := range tests {
@@ -207,6 +208,12 @@ func TestAddToolPanicsOnMistakesOfTheProgram(t *testing.T) {
 	type badType struct {
 		Done chan bool `json:"done"`
 	}
+	type node struct {
+		Kids []node `json:"kids"`
+	}
+	type stringOption struct {
+		Count int `json:"count,string"`
+	}
 	run := func(want string, add func(tools *Tools)) {
 		t.Helper()
 		defer func() {
@@ -232,5 +239,11 @@ func TestAddToolPanicsOnMistakesOfTheProgram(t *testing.T) {
 	})
 	run("can not be used in tool arguments", func(tools *Tools) {
 		AddTool(tools, protocol.Tool{Name: "d"}, func(context.Context, badType) (*protocol.CallToolResponse, error) { return nil, nil })
+	})
+	run("contains itself", func(tools *Tools) {
+		AddTool(tools, protocol.Tool{Name: "e"}, func(context.Context, node) (*protocol.CallToolResponse, error) { return nil, nil })
+	})
+	run("string option of the json tag", func(tools *Tools) {
+		AddTool(tools, protocol.Tool{Name: "f"}, func(context.Context, stringOption) (*protocol.CallToolResponse, error) { return nil, nil })
 	})
 }

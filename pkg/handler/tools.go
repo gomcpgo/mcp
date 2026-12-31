@@ -57,9 +57,14 @@ func NewTools() *Tools {
 // decoded into Args. Arguments that do not fit give an error that names the
 // argument, and run is not called.
 //
+// An integer argument must be between -(2^53 - 1) and 2^53 - 1. JSON does
+// not carry a larger one exactly, so it is refused and not rounded. Take a
+// larger number as a string.
+//
 // AddTool panics when Args can not be described (not a struct, an embedded
-// field, a type with no JSON form) or when the name is taken. Those are
-// mistakes in the program, and they show at startup.
+// field, a type that contains itself, a type with no JSON form, the string
+// option of the json tag) or when the name is taken. Those are mistakes in
+// the program, and they show at startup.
 func AddTool[Args any](t *Tools, tool protocol.Tool, run func(ctx context.Context, args Args) (*protocol.CallToolResponse, error)) {
 	argsType := reflect.TypeOf((*Args)(nil)).Elem()
 	if argsType.Kind() != reflect.Struct {
@@ -69,7 +74,7 @@ func AddTool[Args any](t *Tools, tool protocol.Tool, run func(ctx context.Contex
 		panic(fmt.Sprintf("handler.AddTool %q: a tool with this name is already registered", tool.Name))
 	}
 
-	schema := schemaOf(argsType)
+	schema := schemaOf(argsType, nil)
 	encoded, err := json.Marshal(schema)
 	if err != nil {
 		panic(fmt.Sprintf("handler.AddTool %q: %v", tool.Name, err))
@@ -128,6 +133,10 @@ func (t *Tools) CallTool(ctx context.Context, req *protocol.CallToolRequest) (*p
 	return tool.call(ctx, raw)
 }
 
+// maxExactInteger is 2^53 - 1, the largest integer that a JSON number, read
+// as a float64, is sure to carry exactly.
+const maxExactInteger = 1<<53 - 1
+
 var (
 	rawMessageType  = reflect.TypeOf(json.RawMessage{})
 	unmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
@@ -135,8 +144,9 @@ var (
 
 // schemaOf is the JSON schema of a Go type, as far as checkValue reads it:
 // type, properties, required, items, additionalProperties and enum. A type
-// that decodes itself, or can hold anything, gets the empty schema.
-func schemaOf(t reflect.Type) map[string]interface{} {
+// that decodes itself, or can hold anything, gets the empty schema. inside
+// lists the structs that t is a part of.
+func schemaOf(t reflect.Type, inside []reflect.Type) map[string]interface{} {
 	if t == rawMessageType || t.Kind() == reflect.Interface ||
 		t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType) {
 		return map[string]interface{}{}
@@ -144,7 +154,7 @@ func schemaOf(t reflect.Type) map[string]interface{} {
 
 	switch t.Kind() {
 	case reflect.Ptr:
-		return schemaOf(t.Elem())
+		return schemaOf(t.Elem(), inside)
 	case reflect.String:
 		return map[string]interface{}{"type": "string"}
 	case reflect.Bool:
@@ -159,19 +169,26 @@ func schemaOf(t reflect.Type) map[string]interface{} {
 			// encoding/json reads a []byte from a base64 string.
 			return map[string]interface{}{"type": "string"}
 		}
-		return map[string]interface{}{"type": "array", "items": schemaOf(t.Elem())}
+		return map[string]interface{}{"type": "array", "items": schemaOf(t.Elem(), inside)}
 	case reflect.Map:
 		if t.Key().Kind() != reflect.String {
 			panic(fmt.Sprintf("handler.AddTool: %s: the keys of a map in tool arguments must be strings", t))
 		}
-		return map[string]interface{}{"type": "object", "additionalProperties": schemaOf(t.Elem())}
+		return map[string]interface{}{"type": "object", "additionalProperties": schemaOf(t.Elem(), inside)}
 	case reflect.Struct:
-		return structSchema(t)
+		return structSchema(t, inside)
 	}
 	panic(fmt.Sprintf("handler.AddTool: the type %s can not be used in tool arguments", t))
 }
 
-func structSchema(t reflect.Type) map[string]interface{} {
+func structSchema(t reflect.Type, inside []reflect.Type) map[string]interface{} {
+	for _, outer := range inside {
+		if outer == t {
+			panic(fmt.Sprintf("handler.AddTool: %s: a type that contains itself is not supported in tool arguments", t))
+		}
+	}
+	inside = append(inside, t)
+
 	properties := map[string]interface{}{}
 	required := []string{}
 
@@ -194,7 +211,7 @@ func structSchema(t reflect.Type) map[string]interface{} {
 			name = field.Name
 		}
 
-		property := schemaOf(field.Type)
+		property := schemaOf(field.Type, inside)
 		if description := field.Tag.Get("description"); description != "" {
 			property["description"] = description
 		}
@@ -202,7 +219,11 @@ func structSchema(t reflect.Type) map[string]interface{} {
 			if property["type"] != "string" {
 				panic(fmt.Sprintf("handler.AddTool: %s.%s: the enum tag is for string fields", t, field.Name))
 			}
-			property["enum"] = strings.Split(enum, ",")
+			values := strings.Split(enum, ",")
+			for i := range values {
+				values[i] = strings.TrimSpace(values[i])
+			}
+			property["enum"] = values
 		}
 		properties[name] = property
 
@@ -210,6 +231,11 @@ func structSchema(t reflect.Type) map[string]interface{} {
 		for _, option := range options {
 			if option == "omitempty" {
 				optional = true
+			}
+			if option == "string" {
+				// It makes encoding/json read a number from a string, which
+				// the schema would have to say too.
+				panic(fmt.Sprintf("handler.AddTool: %s.%s: the string option of the json tag is not supported in tool arguments", t, field.Name))
 			}
 		}
 		if !optional {
@@ -258,8 +284,14 @@ func checkValue(schema map[string]interface{}, value interface{}, path string) e
 		}
 
 	case "integer":
-		if n, ok := value.(float64); !ok || n != math.Trunc(n) {
+		n, ok := value.(float64)
+		if !ok || n != math.Trunc(n) {
 			return wrongType("an integer")
+		}
+		// From 2^53 on a float64 no longer holds every integer, so the value
+		// may already be a rounded one.
+		if math.Abs(n) > maxExactInteger {
+			return fmt.Errorf("%s is out of range, an integer argument must be between -%d and %d", describe(path), int64(maxExactInteger), int64(maxExactInteger))
 		}
 
 	case "array":
