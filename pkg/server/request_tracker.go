@@ -14,6 +14,10 @@ import (
 type requestTracker struct {
 	mu      sync.Mutex
 	entries map[string]*trackerEntry
+
+	// finished gets a value each time a request is unregistered, so that
+	// the wait at the end of a connection can look again.
+	finished chan struct{}
 }
 
 type trackerEntry struct {
@@ -23,7 +27,8 @@ type trackerEntry struct {
 
 func newRequestTracker() *requestTracker {
 	return &requestTracker{
-		entries: make(map[string]*trackerEntry),
+		entries:  make(map[string]*trackerEntry),
+		finished: make(chan struct{}, 1),
 	}
 }
 
@@ -74,6 +79,25 @@ func (t *requestTracker) wasCancelled(id interface{}) bool {
 // so the map does not grow unbounded.
 func (t *requestTracker) unregister(id interface{}) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	delete(t.entries, trackerKey(id))
+	t.mu.Unlock()
+
+	select {
+	case t.finished <- struct{}{}:
+	default:
+	}
+}
+
+// awaited is the number of running requests whose answer the client still
+// waits for: the ones that are not cancelled.
+func (t *requestTracker) awaited() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, entry := range t.entries {
+		if !entry.cancelled {
+			n++
+		}
+	}
+	return n
 }

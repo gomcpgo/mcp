@@ -30,14 +30,18 @@ func (e sessionElicitor) Elicit(ctx context.Context, message string, requestedSc
 	return e.ss.elicit(ctx, message, requestedSchema)
 }
 
+// errClientGone is what elicit returns when the input of the connection has
+// ended, so that the answer of the client can not arrive any more.
+var errClientGone = errors.New("the client closed the connection, the elicitation can not be answered")
+
 // defaultElicitationTimeout caps how long elicit waits for a client
 // response when the caller has no ctx deadline of its own.
 const defaultElicitationTimeout = 5 * time.Minute
 
 // Elicit sends an elicitation/create request to the connected client and
-// blocks until the client responds, ctx is cancelled, or the default 5-minute
-// timeout fires (whichever the caller's ctx deadline or the default hits
-// first). Only one elicitation may be in flight at a time per connection,
+// blocks until the client responds, ctx is cancelled, the input of the
+// connection ends, or the default 5-minute timeout fires (whichever the
+// caller's ctx deadline or the default hits first). Only one elicitation may be in flight at a time per connection,
 // concurrent callers serialize.
 //
 // Returns ErrElicitationNotSupported if the client did not advertise the
@@ -67,6 +71,12 @@ func (ss *session) elicit(
 		return nil, err
 	}
 	defer ss.elicitMu.Unlock()
+
+	select {
+	case <-ss.inputEnded:
+		return nil, errClientGone
+	default:
+	}
 
 	// Build and send the request.
 	id := ss.outbound.nextID()
@@ -110,6 +120,10 @@ func (ss *session) elicit(
 			return nil, fmt.Errorf("client returned error: %s", resp.Error.Message)
 		}
 		return parseElicitationResult(resp)
+
+	case <-ss.inputEnded:
+		ss.outbound.cancel(id)
+		return nil, errClientGone
 
 	case <-ctx.Done():
 		ss.outbound.cancel(id)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -66,6 +67,15 @@ func (testTools) CallTool(ctx context.Context, req *protocol.CallToolRequest) (*
 		case <-time.After(3 * time.Second):
 			return text("was not cancelled")
 		}
+	case "deaf":
+		// Ignores the cancel of its context.
+		time.Sleep(5 * time.Second)
+		return text("deaf done")
+	case "ask":
+		if _, err := handler.ElicitorFromContext(ctx).Elicit(ctx, "Go on?", json.RawMessage(`{"type":"object"}`)); err != nil {
+			return nil, err
+		}
+		return text("was answered")
 	}
 	return nil, &protocol.Error{Code: protocol.InvalidParams, Message: "Unknown tool: " + req.Name}
 }
@@ -346,6 +356,64 @@ func TestCancelRightAfterItsRequestIsNotLost(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Errorf("the cancel did not reach the handler, the call ran for %v", elapsed)
+	}
+}
+
+func TestCancelledCallIsNotWaitedForWhenTheInputEnds(t *testing.T) {
+	start := time.Now()
+	messages := runOnInput(t, toolOptions(), callLine("5", "deaf")+
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}`+"\n")
+
+	if _, answered := messages["5"]; answered {
+		t.Errorf("a cancelled request was answered: %v", messages["5"])
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Run waited %v for a call that the client had cancelled", elapsed)
+	}
+}
+
+func TestCallThatDoesNotEndIsLeftAfterTheLimit(t *testing.T) {
+	start := time.Now()
+	messages := runOnInput(t, toolOptions(), callLine("5", "deaf"))
+
+	if _, answered := messages["5"]; answered {
+		t.Errorf("the call was answered: %v", messages["5"])
+	}
+	if elapsed := time.Since(start); elapsed < 1500*time.Millisecond || elapsed > 3*time.Second {
+		t.Errorf("Run returned %v after the input ended, want about 2s", elapsed)
+	}
+}
+
+func TestOpenElicitationEndsWhenTheInputEnds(t *testing.T) {
+	input, client := io.Pipe()
+	output := &lockedBuffer{}
+	options := toolOptions()
+	options.Transport = transport.NewIOTransport(input, output)
+	srv := server.New(options)
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Run() }()
+
+	client.Write([]byte(strings.Replace(initializeLine, `"capabilities":{}`, `"capabilities":{"elicitation":{}}`, 1) + callLine("2", "ask")))
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(output.String(), "elicitation/create"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the tool did not ask, the server wrote: %s", output.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	start := time.Now()
+	client.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not stop after its input ended")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Run waited %v for an elicitation that could not be answered", elapsed)
+	}
+	if written := output.String(); !strings.Contains(written, `"isError":true`) || !strings.Contains(written, "the client closed the connection") {
+		t.Errorf("the call did not end with the error of the elicitation, the server wrote: %s", written)
 	}
 }
 

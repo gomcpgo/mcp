@@ -30,6 +30,10 @@ type session struct {
 	// with the response the client sends back.
 	outbound *outboundTracker
 
+	// inputEnded is closed when the input of the connection has ended. No
+	// answer of the client can arrive after that.
+	inputEnded chan struct{}
+
 	// elicitMu serializes elicit so only one elicitation is on the wire at a
 	// time per connection.
 	elicitMu sync.Mutex
@@ -48,17 +52,21 @@ type session struct {
 
 func newSession(server *Server, t transport.Transport) *session {
 	return &session{
-		server:    server,
-		transport: t,
-		tracker:   newRequestTracker(),
-		outbound:  newOutboundTracker(),
-		logLevel:  protocol.LogLevelInfo,
+		server:     server,
+		transport:  t,
+		tracker:    newRequestTracker(),
+		outbound:   newOutboundTracker(),
+		inputEnded: make(chan struct{}),
+		logLevel:   protocol.LogLevelInfo,
 	}
 }
 
 // handlerDrainTimeout is how long run waits, after the input has ended, for
-// requests that are still running, so that their answers are not lost.
-const handlerDrainTimeout = 10 * time.Second
+// requests that are still running, so that their answers are not lost. It is
+// short because a client that stops a server closes its input and kills the
+// process soon after: Run has to return before that, or the code of the
+// program after Run (its cleanup) never runs.
+const handlerDrainTimeout = 2 * time.Second
 
 // run serves the connection until its input ends.
 func (ss *session) run() error {
@@ -72,8 +80,8 @@ func (ss *session) run() error {
 
 	// Requests run in goroutines of their own. When the input ends, the ones
 	// still running get the chance to answer before the transport stops.
-	var running sync.WaitGroup
-	defer waitForHandlers(&running)
+	defer ss.waitForAnswers()
+	defer close(ss.inputEnded)
 
 	// Process requests and client responses
 	for {
@@ -88,7 +96,7 @@ func (ss *session) run() error {
 				return nil
 			}
 
-			ss.handleMessage(ctx, req, &running)
+			ss.handleMessage(ctx, req)
 
 		case resp := <-ss.transport.Responses():
 			if resp == nil {
@@ -102,18 +110,18 @@ func (ss *session) run() error {
 	}
 }
 
-// waitForHandlers returns when all running requests are done, or after
-// handlerDrainTimeout.
-func waitForHandlers(running *sync.WaitGroup) {
-	done := make(chan struct{})
-	go func() {
-		running.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(handlerDrainTimeout):
-		log.Printf("Requests still running %v after the input ended, leaving without their answers", handlerDrainTimeout)
+// waitForAnswers returns when no request is running whose answer the client
+// still waits for, or after handlerDrainTimeout. A request that the client
+// has cancelled is not waited for: its answer is not sent anyway.
+func (ss *session) waitForAnswers() {
+	limit := time.After(handlerDrainTimeout)
+	for ss.tracker.awaited() > 0 {
+		select {
+		case <-ss.tracker.finished:
+		case <-limit:
+			log.Printf("Requests still running %v after the input ended, leaving without their answers", handlerDrainTimeout)
+			return
+		}
 	}
 }
 
@@ -122,7 +130,7 @@ func waitForHandlers(running *sync.WaitGroup) {
 // handled in place, and a request is registered here and not in its
 // goroutine, so that a notifications/cancelled that follows a request
 // directly always finds it.
-func (ss *session) handleMessage(parent context.Context, req *protocol.Request, running *sync.WaitGroup) {
+func (ss *session) handleMessage(parent context.Context, req *protocol.Request) {
 	if ss.server.logPayloads {
 		log.Printf("MCP server req received:\n%v\n", truncatedJSON(req))
 	}
@@ -150,11 +158,7 @@ func (ss *session) handleMessage(parent context.Context, req *protocol.Request, 
 		return
 	}
 
-	running.Add(1)
-	go func() {
-		defer running.Done()
-		run()
-	}()
+	go run()
 }
 
 // handleRequest runs one request and sends its answer over the transport.
