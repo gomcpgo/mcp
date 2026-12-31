@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -25,6 +26,8 @@ import (
 // alone, so progress, log notifications and elicitation are not available,
 // and handler.ClientInfoFromContext returns the zero value.
 //
+// A request body of more than 4 MB is refused with 413.
+//
 // A request that carries an Origin header is refused, which is the defence
 // against DNS rebinding the specification asks for: MCP clients are not web
 // pages and send none. To serve a web page, check the Origin yourself and
@@ -32,6 +35,9 @@ import (
 func (s *Server) HTTPHandler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
+
+// maxHTTPBody is the largest request body the HTTP handler reads.
+const maxHTTPBody = 4 << 20
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// GET would open a stream from the server and DELETE would end a
@@ -50,8 +56,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHTTPBody))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeHTTPError(w, http.StatusRequestEntityTooLarge, protocol.InvalidRequest, "the request body is larger than 4 MB")
+			return
+		}
 		writeHTTPError(w, http.StatusBadRequest, protocol.ParseError, "could not read the request body: "+err.Error())
 		return
 	}

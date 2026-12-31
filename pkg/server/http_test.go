@@ -163,6 +163,7 @@ func TestHTTPRefusals(t *testing.T) {
 		{"batch", "[" + ping + "]", nil, http.StatusBadRequest, protocol.InvalidRequest},
 		{"wrong JSON-RPC version", `{"jsonrpc":"1.0","id":1,"method":"ping"}`, nil, http.StatusBadRequest, protocol.InvalidRequest},
 		{"unsupported protocol version", ping, map[string]string{"MCP-Protocol-Version": "1999-01-01"}, http.StatusBadRequest, protocol.InvalidRequest},
+		{"body that is too large", `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + strings.Repeat("x", 4<<20) + `"}}`, nil, http.StatusRequestEntityTooLarge, protocol.InvalidRequest},
 		{"request of a web page", ping, map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden, protocol.InvalidRequest},
 	}
 	for _, tt := range tests {
