@@ -150,7 +150,8 @@ The input schema is derived from the struct:
 - An argument is required unless its `json` tag has `omitempty` or the field is a pointer.
 - The `description` tag is the description of the argument.
 - The `enum` tag lists the values a string argument can have, separated by commas.
-- Nested structs, slices and maps with string keys are supported. Embedded fields are not.
+- Nested structs, slices and maps with string keys are supported. Embedded fields, a type that contains itself and the `string` option of the `json` tag are not: `AddTool` panics at startup with a message that names the type.
+- An integer argument must be between -(2^53 - 1) and 2^53 - 1. JSON does not carry a larger one exactly, so it is refused and not rounded. Take a larger number as a string.
 
 When the tool is called, the arguments are checked against that schema and decoded into the struct. Arguments that do not fit are not passed to your function. The model gets an error that names the argument, for example `argument "limit" must be an integer, got a string`, and can correct the call.
 
@@ -216,6 +217,7 @@ This is the Streamable HTTP transport of the MCP specification in its simple for
 - TLS and the check of the caller are yours. The handler does neither.
 - The context a tool handler gets is derived from the context of the HTTP request. A value that your own check puts there, the tenant for example, reaches `CallTool`. A client that goes away cancels the call.
 - There is no session and no stream from the server. Progress, log notifications and elicitation are not available over HTTP, and `handler.ClientInfoFromContext` returns the zero value.
+- A request body of more than 4 MB is refused with 413.
 - A request with an `Origin` header is refused with 403. This is the defence against DNS rebinding that the specification asks for, and MCP clients are not web pages and send no `Origin`. To serve a web page, check the `Origin` in your own middleware and remove the header before the request reaches the handler.
 
 ## Tools That Change
@@ -238,6 +240,8 @@ The log goes to standard error and has one line per request: the method, the nam
 ```
 MCP tools/call search: ok in 132ms, 45 bytes in, 2048 bytes out
 ```
+
+After the colon comes `ok`, `tool error` (a result with `isError`), `error` with the JSON-RPC code, or `cancelled` for a call that the client cancelled and that got no answer.
 
 To see every request and answer in full while you debug, set the environment variable `MCP_LOG_PAYLOADS=1`.
 
@@ -425,6 +429,8 @@ A server can also be driven from a shell pipe. The answers are written before th
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./my-server
 ```
+
+After the input has ended, `Run` waits at most 2 seconds for calls that are still running, and then returns without their answers. It does not wait for a call that the client has cancelled. A call that waits for an answer to `Elicit` gets an error at once.
 
 ## Best Practices
 
