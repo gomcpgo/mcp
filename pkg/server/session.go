@@ -333,6 +333,11 @@ func (ss *session) dispatchRequest(ctx context.Context, req *protocol.Request) (
 		if err != nil {
 			return toolFailure(err)
 		}
+		// content is a required array in a tool result. A client rejects
+		// the null that a nil slice would be sent as.
+		if result != nil && result.Content == nil {
+			result.Content = []protocol.ToolContent{}
+		}
 		return result, nil
 
 	case protocol.MethodResourcesList:

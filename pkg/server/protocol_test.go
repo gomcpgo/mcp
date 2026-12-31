@@ -57,6 +57,8 @@ func (testTools) CallTool(ctx context.Context, req *protocol.CallToolRequest) (*
 		return text("not reached")
 	case "nil":
 		return nil, nil
+	case "nothing":
+		return &protocol.CallToolResponse{}, nil
 	case "slow":
 		time.Sleep(200 * time.Millisecond)
 		return text("slow done")
@@ -204,6 +206,17 @@ func TestEmptyTextResultKeepsItsTextField(t *testing.T) {
 		t.Fatalf("call: %v", err)
 	}
 	if want := `{"content":[{"type":"text","text":""}]}`; string(raw) != want {
+		t.Errorf("result = %s, want %s", raw, want)
+	}
+}
+
+func TestResultWithoutContentHasAnEmptyContentArray(t *testing.T) {
+	raw, err := mcptest.NewClient(t, toolOptions()).Call(protocol.MethodToolsCall,
+		map[string]interface{}{"name": "nothing"})
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	if want := `{"content":[]}`; string(raw) != want {
 		t.Errorf("result = %s, want %s", raw, want)
 	}
 }
